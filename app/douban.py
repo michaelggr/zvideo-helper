@@ -1,6 +1,8 @@
-"""豆瓣客户端：等价于插件里的 DoubanHelper，并增加了风控识别与 ck 刷新。"""
+"""豆瓣客户端：等价于插件里的 DoubanHelper，并增加了风控识别、ck 刷新与标题匹配。"""
+import difflib
 import re
 import time
+import unicodedata
 from urllib.parse import unquote
 
 import requests
@@ -14,6 +16,67 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/113.0.0.0 Safari/537.36 Edg/113.0.1774.57"
 )
+
+_CN_NUM = {"一": "1", "二": "2", "三": "3", "四": "4", "五": "5",
+           "六": "6", "七": "7", "八": "8", "九": "9", "十": "10"}
+_CN_NUM_CHARS = "一二三四五六七八九十"
+_PUNCT_RE = re.compile(r"[\s·•・\.\-_—–:：,，、!！?？'\"“”‘’()（）\[\]【】《》/\\|~～]+")
+_SEASON_RE = re.compile(r"第([" + _CN_NUM_CHARS + r"]+)([季部集期])")
+
+
+def _cn_to_number(s: str) -> str:
+    if s == "十":
+        return "10"
+    if "十" in s:
+        left, _, right = s.partition("十")
+        tens = _CN_NUM.get(left, "1") if left else "1"
+        ones = _CN_NUM.get(right, "0") if right else "0"
+        try:
+            return str(int(tens) * 10 + int(ones))
+        except ValueError:
+            return s
+    return "".join(_CN_NUM.get(ch, ch) for ch in s)
+
+
+def normalize_title(title: str) -> str:
+    """标题归一化：去空白/标点、中文数字转阿拉伯数字、统一小写。"""
+    s = unicodedata.normalize("NFKC", str(title or "")).lower()
+    s = _SEASON_RE.sub(lambda m: "第" + _cn_to_number(m.group(1)) + m.group(2), s)
+    s = _PUNCT_RE.sub("", s)
+    return s
+
+
+def pick_best_candidate(query: str, candidates):
+    """从豆瓣搜索结果里挑出与 query 名称匹配的条目，避免原插件「无脑取第一条」造成的错标。
+
+    规则：归一化后完全相同 > 互为包含（取最长） > 相似度 >= 0.75；都不满足返回 None。
+    """
+    if not candidates:
+        return None
+    qn = normalize_title(query)
+    if not qn:
+        return None
+    for c in candidates:
+        if normalize_title(c["title"]) == qn:
+            return c
+    contains = []
+    for c in candidates:
+        cn = normalize_title(c["title"])
+        if len(cn) < 2:
+            continue
+        if cn in qn or qn in cn:
+            contains.append((len(cn), c))
+    if contains:
+        contains.sort(key=lambda x: -x[0])
+        return contains[0][1]
+    best, best_ratio = None, 0.0
+    for c in candidates:
+        ratio = difflib.SequenceMatcher(None, qn, normalize_title(c["title"])).ratio()
+        if ratio > best_ratio:
+            best, best_ratio = c, ratio
+    if best is not None and best_ratio >= 0.75:
+        return best
+    return None
 
 
 class DoubanError(Exception):
@@ -86,8 +149,11 @@ class DoubanClient:
 
     # ---------- 搜索 ----------
     @staticmethod
-    def parse_search(html: str):
+    def parse_search_candidates(html: str):
+        """解析搜索结果页里的全部分类候选：[{title, subject_id, score, year}, ...]"""
         soup = BeautifulSoup(html.encode("utf-8"), "lxml")
+        out = []
+        seen = set()
         for div in soup.find_all("div", class_="title"):
             a_tag = div.find("a")
             if not a_tag:
@@ -96,12 +162,13 @@ class DoubanClient:
             m = re.search(r"subject/(\d+)", link)
             if not m:
                 continue
-            try:
-                title = a_tag.get_text(strip=True)
-            except Exception:
-                title = None
+            title = a_tag.get_text(strip=True)
             if not title:
                 continue
+            subject_id = m.group(1)
+            if subject_id in seen:
+                continue
+            seen.add(subject_id)
             cast = div.find(class_="subject-cast")
             year = ""
             if cast:
@@ -110,15 +177,11 @@ class DoubanClient:
                     year = txt[-4:]
             rating = div.find(class_="rating_nums")
             score = rating.get_text(strip=True) if rating else 0
-            try:
-                subject_id = m.group(1)
-            except Exception:
-                continue
-            return title, subject_id, score, year
-        return None, None, None, None
+            out.append({"title": title, "subject_id": subject_id, "score": score, "year": year})
+        return out
 
     def search_subject(self, title: str):
-        """按名称搜索，返回 (subject_name, subject_id, score)；找不到返回 (None, None, None)。"""
+        """按名称搜索并挑选匹配的条目，返回 (subject_name, subject_id, score)；找不到返回 (None, None, None)。"""
         headers = {"Cookie": self.cookie_header(), "Referer": "https://www.douban.com/"}
         try:
             r = self.session.get(
@@ -133,11 +196,16 @@ class DoubanClient:
             raise DoubanBlocked(f"豆瓣返回 HTTP {r.status_code}（触发风控/需要验证）")
         if r.status_code != 200:
             raise DoubanError(f"搜索 {title} 失败，状态码：{r.status_code}")
-        name, sid, score, _year = self.parse_search(r.text)
-        if not sid:
+        candidates = self.parse_search_candidates(r.text)
+        if not candidates:
             logger.error(f"找不到 {title} 相关条目")
             return None, None, None
-        return name, sid, score
+        best = pick_best_candidate(title, candidates)
+        if not best:
+            names = "、".join(f"{c['title']}({c['subject_id']})" for c in candidates[:5])
+            logger.error(f"搜索「{title}」没有名称匹配的条目，已跳过（豆瓣候选：{names}）")
+            return None, None, None
+        return best["title"], best["subject_id"], best["score"]
 
     # ---------- 写观影状态 ----------
     def set_watching_status(self, subject_id: str, status: str = "do", private: bool = True) -> bool:
