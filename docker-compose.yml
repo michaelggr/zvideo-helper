@@ -10,9 +10,12 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - DATA_DIR=/data
+      - PYTHONDONTWRITEBYTECODE=1
     volumes:
       - ./data:/data
-      # 极空间「极影视」数据库（只读挂载也可，但插件需要回写评分，故读写挂载）
+      # 把 app 目录挂进去：以后更新代码只需覆盖 app/ 下的文件再重启容器，无需重建镜像
+      - ./app:/app/app
+      # 极空间「极影视」数据库（插件需要回写评分，故读写挂载）
       - /zspace/zsrp/sqlite/zvideo:/zvideo
     logging:
       driver: json-file
