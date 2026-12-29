@@ -20,7 +20,10 @@ DEFAULT_CONFIG = {
     "use_douban_score": True,
     "douban_score_update_days": 3,
     # —— 单功能版新增字段 ——
-    "query_interval": 10,          # 每条豆瓣请求前的间隔秒数（原插件固定 10s）
+    "query_interval": 10,          # 每条豆瓣请求的基础间隔秒数（实际会加 0~30% 随机抖动）
+    "max_queries_per_run": 120,    # 单次任务最多发出的豆瓣请求数（0 = 不限制），超出则顺延到下次
+    "keepalive_enabled": True,     # 低频保活：检测豆瓣登录态是否仍有效
+    "keepalive_interval_hours": 24,  # 保活最小间隔（小时，最小 6）；当天任务已访问过豆瓣则自动跳过
     "webhook_url": "",             # 开启通知时的通用 Webhook（POST JSON: {title, text}）
     "cookiecloud": {
         "key": "",
@@ -39,6 +42,7 @@ PATHS = {
     "cache": DATA_DIR / "cache.json",
     "state": DATA_DIR / "state.json",
     "cookies": DATA_DIR / "cookies",
+    "session": DATA_DIR / "session.json",
     "logs": DATA_DIR / "logs",
     "backups": DATA_DIR / "backups",
 }

@@ -19,7 +19,7 @@ import time
 import requests
 from Crypto.Cipher import AES
 
-from . import config
+from . import config, session as session_store
 from .logutil import setup as _log_setup
 
 logger = _log_setup()
@@ -134,6 +134,27 @@ def build_cookie_dict(cookie_data: dict, base: str = "douban.com") -> dict:
             if name not in merged:  # 先出现的优先（.douban.com 这组在最前）
                 merged[name] = str(value)
     return merged
+
+
+def douban_cookie_expiry(cookie_data: dict, name: str = "dbcl2", base: str = "douban.com") -> float:
+    """取 CookieCloud 数据中某个豆瓣 Cookie 的 expirationDate（秒级时间戳），没有则 0。"""
+    latest = 0.0
+    for site, cookies in (cookie_data or {}).items():
+        if not isinstance(cookies, list):
+            continue
+        for c in cookies:
+            if not isinstance(c, dict) or c.get("name") != name:
+                continue
+            dom = c.get("domain") or site or ""
+            if base_domain(dom) != base:
+                continue
+            try:
+                exp = float(c.get("expirationDate") or 0)
+            except (TypeError, ValueError):
+                exp = 0.0
+            if exp > latest:
+                latest = exp
+    return latest
 
 
 def parse_cookie_string(cookie_str: str) -> dict:
@@ -263,12 +284,19 @@ class CookieCloudClient:
             "cookie_names": sorted(cookies.keys()),
             "has_dbcl2": "dbcl2" in cookies,
             "has_ck": "ck" in cookies,
+            "dbcl2_expires_at": douban_cookie_expiry(cookie_data, "dbcl2"),
         }
         return cookies, meta
 
 
-def get_douban_cookies(cfg: dict = None):
-    """按插件逻辑取豆瓣 Cookie：插件配置了 cookie 就用手动值，否则走 CookieCloud。
+def get_douban_cookies(cfg: dict = None, persist: bool = False):
+    """按优先级取豆瓣 Cookie：
+
+      1. 插件配置了手动 cookie —— 始终优先（与原插件一致）；
+      2. 服务端会话 /data/session.json（平时运行用这一份，自动吸收豆瓣新下发的 Cookie）；
+      3. CookieCloud 上传的数据 —— 只作为「首次导入」或「浏览器重新登录后 dbcl2 变了」的种子。
+
+    CookieCloud 不可用（浏览器没开、文件被删、解密失败）时，只要会话里已有 Cookie 就照常工作。
 
     返回 (cookies_dict, meta)
     """
@@ -280,5 +308,64 @@ def get_douban_cookies(cfg: dict = None):
             raise CookieCloudError("手动配置的豆瓣 cookie 无法解析")
         return cookies, {"source": "manual", "cookie_names": sorted(cookies.keys()),
                          "has_dbcl2": "dbcl2" in cookies, "has_ck": "ck" in cookies}
-    client = CookieCloudClient(cfg.get("cookiecloud") or {})
-    return client.fetch()
+
+    # 1) 会话里已有的 Cookie
+    sess = session_store.snapshot()
+    base = dict(sess.get("cookies") or {})
+    source = "session" if base else ""
+    seeded = False
+
+    # 2) 尝试读取 CookieCloud（有就用它做种子或换号来源）
+    cc_cookies, cc_meta, cc_err = None, {}, ""
+    try:
+        client = CookieCloudClient(cfg.get("cookiecloud") or {})
+        cc_cookies, cm = client.fetch()
+        cc_meta = {
+            "cc_source": cm.get("source"),
+            "cc_file_mtime_str": cm.get("file_mtime_str"),
+            "cc_update_time": cm.get("update_time"),
+        }
+        if cm.get("dbcl2_expires_at"):
+            cc_meta["dbcl2_expires_at"] = cm["dbcl2_expires_at"]
+    except Exception as e:  # noqa
+        cc_err = str(e)
+
+    if cc_cookies:
+        cc_dbcl2 = cc_cookies.get("dbcl2") or ""
+        sess_dbcl2 = base.get("dbcl2") or ""
+        need_seed = False
+        if not base:
+            need_seed = True
+        elif cc_dbcl2 and cc_dbcl2 != sess_dbcl2:
+            # 浏览器重新登录过 / 换了账号：CookieCloud 里的 dbcl2 更新
+            need_seed = True
+        if need_seed:
+            merged = dict(cc_cookies)
+            for k, v in base.items():          # 保留会话里 CookieCloud 没有的字段
+                merged.setdefault(k, v)
+            base = merged
+            source = "cookiecloud"
+            seeded = True
+            if persist:
+                session_store.seed(base, "cookiecloud", cc_meta.get("dbcl2_expires_at") or 0)
+        elif "ck" not in base and cc_cookies.get("ck"):
+            base["ck"] = cc_cookies["ck"]
+            seeded = True
+            if persist:
+                session_store.merge({"ck": cc_cookies["ck"]})
+    elif not base:
+        raise CookieCloudError(f"没有可用的豆瓣 Cookie（CookieCloud：{cc_err or '无数据'}）")
+
+    if not base:
+        raise CookieCloudError(f"没有可用的豆瓣 Cookie（CookieCloud：{cc_err or '无数据'}）")
+
+    meta = {
+        "source": source or "session",
+        "cookie_names": sorted(base.keys()),
+        "has_dbcl2": "dbcl2" in base,
+        "has_ck": "ck" in base,
+        "seeded_from_cookiecloud": seeded,
+        "cookiecloud_error": cc_err,
+    }
+    meta.update(cc_meta)
+    return base, meta

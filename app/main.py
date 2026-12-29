@@ -65,7 +65,7 @@ def create_app():
         body = request.get_json(silent=True) or {}
         patch = {}
         bool_fields = ("enabled", "notify", "sync_douban_status", "clean_cache",
-                       "use_douban_score", "onlyonce")
+                       "use_douban_score", "onlyonce", "keepalive_enabled")
         for k in bool_fields:
             if k in body:
                 patch[k] = bool(body[k])
@@ -83,6 +83,18 @@ def create_app():
                 patch["query_interval"] = max(0.0, float(body["query_interval"] if body["query_interval"] not in (None, "") else 10))
             except (TypeError, ValueError):
                 return jsonify({"ok": False, "error": "请求间隔必须是数字"}), 400
+        if "max_queries_per_run" in body:
+            try:
+                v = body["max_queries_per_run"]
+                patch["max_queries_per_run"] = max(0, int(v if v not in (None, "") else 0))
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "单次请求上限必须是整数"}), 400
+        if "keepalive_interval_hours" in body:
+            try:
+                v = body["keepalive_interval_hours"]
+                patch["keepalive_interval_hours"] = max(6.0, float(v if v not in (None, "") else 24))
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "保活间隔必须是数字（小时）"}), 400
         if "webhook_url" in body:
             patch["webhook_url"] = str(body["webhook_url"] or "").strip()
         if "cookie" in body:
@@ -133,6 +145,12 @@ def create_app():
         body = request.get_json(silent=True) or {}
         keyword = (body.get("keyword") or "活着").strip() or "活着"
         res = runner.test_douban_cookie(keyword)
+        return jsonify(res)
+
+    @app.post("/api/keepalive")
+    def api_keepalive():
+        """立即检测一次豆瓣登录态（只发 1 个请求到 /mine/）。"""
+        res = runner.keepalive_once(manual=True)
         return jsonify(res)
 
     # ---------------- CookieCloud 兼容服务端 ----------------
@@ -186,6 +204,15 @@ def main():
     cfg = config.load()
     logutil.setup()
     logger.info(f"极影视助手·单功能版 v{__version__} 启动，数据目录：{config.DATA_DIR}")
+    # 启动时确保服务端会话已初始化（首次部署会从 CookieCloud 导入一次种子，之后不再依赖它）
+    try:
+        _, _meta = cookiecloud.get_douban_cookies(cfg, persist=True)
+        if _meta.get("seeded_from_cookiecloud"):
+            logger.info("启动时已从 CookieCloud 导入豆瓣 Cookie 到服务端会话")
+        elif _meta.get("source") == "session":
+            logger.info("启动时已加载服务端豆瓣会话（/data/session.json）")
+    except Exception as e:  # noqa
+        logger.warning(f"启动时初始化豆瓣会话失败（稍后运行任务时会重试）：{e}")
     app = create_app()
     scheduler.start()
     runner.set_scheduler(scheduler)

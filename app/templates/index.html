@@ -69,7 +69,7 @@
     <div class="logo">极</div>
     <div style="flex:1">
       <h1>极影视助手 <span class="sub">· 单功能版 v{{ version }}</span></h1>
-      <div class="sub">极影视 ↔ 豆瓣 观影状态 / 评分同步 · 内置 CookieCloud 接收端</div>
+      <div class="sub">极影视 ↔ 豆瓣 观影状态 / 评分同步 · 服务端会话保活 · 内置 CookieCloud 接收端</div>
     </div>
     <span id="runBadge" class="pill ok">空闲</span>
   </header>
@@ -86,15 +86,20 @@
       <div class="hint" id="stLastSummary" style="margin-top:8px"></div>
     </div>
     <div class="card">
-      <h2>豆瓣 Cookie（CookieCloud）</h2>
-      <div class="kv"><span class="k">状态</span><span class="v" id="ckState">—</span></div>
-      <div class="kv"><span class="k">来源</span><span class="v" id="ckSource">—</span></div>
-      <div class="kv"><span class="k">字段</span><span class="v" id="ckNames">—</span></div>
+      <h2>豆瓣登录态（服务端会话）</h2>
+      <div class="kv"><span class="k">登录状态</span><span class="v" id="ssState">—</span></div>
+      <div class="kv"><span class="k">Cookie 来源</span><span class="v" id="ssSource">—</span></div>
+      <div class="kv"><span class="k">最近检测</span><span class="v" id="ssChecked">—</span></div>
+      <div class="kv"><span class="k">dbcl2 到期（参考）</span><span class="v" id="ssExp">—</span></div>
+      <div class="kv"><span class="k">上次豆瓣访问</span><span class="v" id="ssLastReq">—</span></div>
+      <div class="kv"><span class="k">上次保活</span><span class="v" id="ssKA">—</span></div>
+      <div class="kv"><span class="k">Cookie 字段</span><span class="v" id="ckNames">—</span></div>
       <div class="kv"><span class="k">浏览器最近上传</span><span class="v" id="ckMtime">—</span></div>
-      <div class="kv"><span class="k">扩展数据时间</span><span class="v" id="ckUpdated">—</span></div>
       <div class="actions" style="margin:10px 0 0">
+        <button class="ghost" onclick="checkLogin(this)">检测登录态</button>
         <button class="ghost" onclick="testCookie(this)">测试豆瓣 Cookie</button>
       </div>
+      <div class="hint">首次由 CookieCloud 导入，之后保存在服务端 <code>/data/session.json</code>，<b>不再依赖浏览器在线</b>；保活每天至多 1 次请求，近期任务已访问过豆瓣时自动跳过。</div>
     </div>
     <div class="card">
       <h2>极影视数据库</h2>
@@ -124,7 +129,8 @@
         <label class="switch"><input type="checkbox" id="c_enabled"> 启用插件（注册定时任务）</label>
         <label class="switch"><input type="checkbox" id="c_sync"> 同步在看/已看至豆瓣</label>
         <label class="switch"><input type="checkbox" id="c_usedouban"> 使用豆瓣评分（关闭则用 TMDB 评分）</label>
-        <label class="switch"><input type="checkbox" id="c_notify"> 开启通知（Webhook）</label>
+        <label class="switch"><input type="checkbox" id="c_keepalive"> 每日低频保活（检测豆瓣登录态；当天任务已访问豆瓣则自动跳过）</label>
+        <label class="switch"><input type="checkbox" id="c_notify"> 开启通知（Webhook，登录失效时也会提醒）</label>
         <div class="row">
           <div>
             <label>执行周期（cron，5 段，Asia/Shanghai）</label>
@@ -135,16 +141,25 @@
             <input type="number" id="c_days" min="0" step="1">
           </div>
           <div>
-            <label>豆瓣请求间隔（秒）</label>
+            <label>豆瓣请求间隔（秒，实际再加 0~30% 随机抖动）</label>
             <input type="number" id="c_interval" min="0" step="1">
+          </div>
+          <div>
+            <label>单次任务请求上限（0 = 不限，超出顺延到下次）</label>
+            <input type="number" id="c_maxq" min="0" step="1">
+          </div>
+          <div>
+            <label>保活最小间隔（小时，最小 6）</label>
+            <input type="number" id="c_ka_hours" min="6" step="1">
           </div>
           <div>
             <label>极影视数据库路径</label>
             <input type="text" id="c_dbpath" placeholder="/zvideo/zvideo.db">
           </div>
         </div>
-        <label>豆瓣 Cookie（留空则从 CookieCloud 获取；填了则优先用手动值）</label>
-        <input type="text" id="c_cookie" placeholder="留空 = 使用 CookieCloud">
+        <label>豆瓣 Cookie（手动，留空 = 使用服务端会话；填了则优先用手动值）</label>
+        <input type="text" id="c_cookie" placeholder="留空 = 使用服务端会话（首次由 CookieCloud 导入）">
+        <div class="hint">只有登录失效需要更新时才用得到：浏览器重新登录一次后 CookieCloud 会自动更新会话；也可以把浏览器请求头里的 Cookie 整段粘贴到这里。</div>
         <label>通知 Webhook 地址（开启通知时 POST {title,text}）</label>
         <input type="text" id="c_webhook" placeholder="http://192.168.0.14:32772/wecomchan?sendkey=...&msg={msg}&msg_type=text">
         <details>
@@ -220,20 +235,41 @@ function renderStatus(){
   } else { $('stLast').textContent='暂无'; $('stLastSummary').textContent=''; }
   $('stCache').textContent = s.cache_size + ' 条';
 
+  const ss = s.session || {};
   const ck = s.cookie || {};
-  const meta = ck.meta || {};
-  if(ck.ok){
-    $('ckState').innerHTML = '<span class="pill '+(meta.has_dbcl2?'ok':'warn')+'">'+(meta.has_dbcl2?'正常（含 dbcl2 登录态）':'缺少 dbcl2，可能已失效')+'</span>';
-    $('ckSource').textContent = ck.source === 'manual' ? '手动配置' : (ck.source === 'local' ? 'CookieCloud 本地数据' : 'CookieCloud 远程');
-    $('ckNames').textContent = (meta.cookie_names||[]).join(', ');
-    $('ckMtime').textContent = meta.file_mtime_str || '—';
-    $('ckUpdated').textContent = meta.update_time || '—';
+  const ckcloud = (ck.cookiecloud) || {};
+  const kaLabel = {valid:'登录有效', invalid:'登录已失效', blocked:'触发风控', unknown:'无法判断', error:'请求失败'};
+  if(ss.ready){
+    let pill = '<span class="pill warn">尚未检测</span>';
+    if(ss.login_ok === true) pill = '<span class="pill ok">登录正常'+(ss.login_uid ? (' · UID '+esc(ss.login_uid)) : '')+'</span>';
+    else if(ss.login_ok === false) pill = '<span class="pill err">登录已失效</span>';
+    if(s.blocked) pill = '<span class="pill err">风控冷却中</span>';
+    $('ssState').innerHTML = pill;
+    const seedMap = {cookiecloud:'CookieCloud 导入', manual:'手动 Cookie', '':'—'};
+    $('ssSource').textContent = (seedMap[ss.seed_source] || ss.seed_source || '—') + ' · ' + ss.cookie_count + ' 个字段';
+    $('ssChecked').textContent = ss.login_checked_at || '尚未检测';
+    let expTxt = '—';
+    if(ss.dbcl2_expires_at){
+      expTxt = ss.dbcl2_expires_at + (ss.dbcl2_days_left != null ? ('（约剩 ' + ss.dbcl2_days_left + ' 天）') : '');
+    }
+    if(ss.dbcl2_days_left != null && ss.dbcl2_days_left <= 5){
+      $('ssExp').innerHTML = '<span style="color:var(--warn)">'+esc(expTxt)+'</span>';
+    } else { $('ssExp').textContent = expTxt; }
+    $('ssLastReq').textContent = ss.last_request_at || '—';
+    $('ssKA').textContent = ss.last_keepalive_at
+      ? (ss.last_keepalive_at + ' · ' + (kaLabel[ss.last_keepalive_result] || ss.last_keepalive_result || '') + (ss.keepalive_count ? ('（累计 '+ss.keepalive_count+' 次）') : ''))
+      : ('尚未执行' + (s.scheduler && s.scheduler.keepalive_next_run ? '，下次 ' + s.scheduler.keepalive_next_run : ''));
+    $('ckNames').textContent = (ss.cookie_names || []).join(', ') || '—';
+    $('ckMtime').textContent = ckcloud.mtime_str || '—';
   } else {
-    $('ckState').innerHTML = '<span class="pill err">不可用</span>';
-    $('ckSource').textContent = '—';
-    $('ckNames').textContent = ck.error || '—';
-    $('ckMtime').textContent = (ck.cookiecloud && ck.cookiecloud.mtime_str) || '—';
-    $('ckUpdated').textContent = '—';
+    $('ssState').innerHTML = '<span class="pill err">会话未建立</span>';
+    $('ssSource').textContent = '—';
+    $('ssChecked').textContent = '—';
+    $('ssExp').textContent = '—';
+    $('ssLastReq').textContent = '—';
+    $('ssKA').textContent = '—';
+    $('ckNames').textContent = ck.error || (ck.meta && (ck.meta.cookie_names||[]).join(', ')) || '—';
+    $('ckMtime').textContent = ckcloud.mtime_str || '—';
   }
 
   const db = s.db || {};
@@ -245,7 +281,15 @@ function renderStatus(){
 
   let alerts = '';
   if(s.blocked){
-    alerts += '<div class="card" style="border-color:var(--err);margin-bottom:14px"><b style="color:var(--err)">豆瓣风控冷却中</b>：'+esc(s.blocked_reason||'')+'<div class="hint">已自动暂停请求，冷却约 30 分钟；可稍后手动重试，期间请勿频繁刷新搜索。</div></div>';
+    alerts += '<div class="card" style="border-color:var(--err);margin-bottom:14px"><b style="color:var(--err)">豆瓣风控冷却中</b>：'+esc(s.blocked_reason||'')+'<div class="hint">已自动暂停豆瓣请求'+(s.blocked_until?('至 '+esc(s.blocked_until)):'')+'；连续触发时冷却时间递增（30 分钟 → 2 小时 → 6 小时 → 12 小时），期间不会自动重试，请勿手动反复点测试。</div></div>';
+  }
+  if(ss.ready && ss.login_ok === false){
+    alerts += '<div class="card" style="border-color:var(--err);margin-bottom:14px"><b style="color:var(--err)">豆瓣登录态已失效</b>：已暂停向豆瓣发请求，避免徒劳刷接口触发风控。<div class="hint">处理方法（二选一）：① 在浏览器重新登录一次豆瓣，CookieCloud 上传新的 dbcl2 后会自动更新服务端会话；② 打开豆瓣任意页面按 F12 → Network → 点一条 douban.com 请求 → 复制请求头里的 Cookie 整段，粘贴到下方「豆瓣 Cookie」并保存，再点本卡片「检测登录态」。</div></div>';
+  } else if(ss.ready && ss.dbcl2_days_left != null && ss.dbcl2_days_left <= 5){
+    alerts += '<div class="card" style="border-color:var(--warn);margin-bottom:14px"><b style="color:var(--warn)">dbcl2 的浏览器有效期不足 5 天</b><div class="hint">这只是 CookieCloud 记录的到期时间；服务端仍会继续低频保活，只要「检测登录态」还是绿色就无需处理。若哪天变成失效，按提示重新登录一次更新 Cookie 即可。</div></div>';
+  }
+  if(ss.ready && ss.last_keepalive_result === 'blocked'){
+    alerts += '<div class="card" style="border-color:var(--warn);margin-bottom:14px"><b style="color:var(--warn)">保活检测触发过豆瓣风控</b>：已自动暂停并延长间隔，不再重试；冷却结束后再观察。</div>';
   }
   if(lr && lr.warnings && lr.warnings.length){
     alerts += '<div class="card" style="border-color:var(--warn);margin-bottom:14px"><b style="color:var(--warn)">提示</b><br>'+lr.warnings.map(esc).join('<br>')+'</div>';
@@ -260,13 +304,16 @@ function fillConfig(c){
   $('c_enabled').checked = !!c.enabled;
   $('c_sync').checked = !!c.sync_douban_status;
   $('c_usedouban').checked = !!c.use_douban_score;
+  $('c_keepalive').checked = c.keepalive_enabled !== false;
   $('c_notify').checked = !!c.notify;
   $('c_cron').value = c.cron || '';
   $('c_days').value = c.douban_score_update_days;
   $('c_interval').value = c.query_interval;
+  $('c_maxq').value = c.max_queries_per_run != null ? c.max_queries_per_run : 120;
+  $('c_ka_hours').value = c.keepalive_interval_hours != null ? c.keepalive_interval_hours : 24;
   $('c_dbpath').value = c.db_path || '';
   $('c_cookie').value = '';
-  $('c_cookie').placeholder = c.cookie_set ? '已手动配置（留空保持不变）' : '留空 = 使用 CookieCloud';
+  $('c_cookie').placeholder = c.cookie_set ? '已手动配置（留空保持不变）' : '留空 = 使用服务端会话（首次由 CookieCloud 导入）';
   $('c_webhook').value = c.webhook_url || '';
   $('c_cckey').value = cc.key || '';
   $('c_ccpwd').value = '';
@@ -287,10 +334,13 @@ async function saveConfig(ev){
     enabled: $('c_enabled').checked,
     sync_douban_status: $('c_sync').checked,
     use_douban_score: $('c_usedouban').checked,
+    keepalive_enabled: $('c_keepalive').checked,
     notify: $('c_notify').checked,
     cron: $('c_cron').value.trim(),
     douban_score_update_days: parseInt($('c_days').value||'0',10),
     query_interval: parseFloat($('c_interval').value||'10'),
+    max_queries_per_run: parseInt($('c_maxq').value||'0',10),
+    keepalive_interval_hours: parseFloat($('c_ka_hours').value||'24'),
     db_path: $('c_dbpath').value.trim(),
     webhook_url: $('c_webhook').value.trim(),
     cookiecloud: {
@@ -313,6 +363,18 @@ async function runTask(task){
   const r = await fetch('/api/run', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({task})});
   const j = await r.json();
   toast(j.message || (j.ok?'已开始':'启动失败'));
+  fetchStatus();
+}
+
+async function checkLogin(btn){
+  if(btn){ btn.disabled = true; btn.textContent = '检测中…'; }
+  try{
+    const r = await fetch('/api/keepalive', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const j = await r.json();
+    const icon = j.ok ? '✅ ' : '⚠️ ';
+    toast(icon + (j.message || j.state || '检测完成'), 4500);
+  }catch(e){ toast('检测请求异常：'+e); }
+  if(btn){ btn.disabled = false; btn.textContent = '检测登录态'; }
   fetchStatus();
 }
 

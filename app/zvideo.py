@@ -7,6 +7,7 @@
 """
 import json
 import os
+import random
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -47,11 +48,16 @@ class ZvideoService:
             self.interval = max(0.0, float(self.cfg.get("query_interval", 10) or 0))
         except (TypeError, ValueError):
             self.interval = 10.0
+        try:
+            self.max_queries = max(0, int(self.cfg.get("max_queries_per_run", 120) or 0))
+        except (TypeError, ValueError):
+            self.max_queries = 120
         self.client = None            # DoubanClient，由 runner 注入
         self._last_query_at = 0.0
         self.query_count = 0
         self._aborted = False
         self._abort_reason = ""
+        self._budget_hit = False
 
     # ---------------- 基础 ----------------
     def _connect(self):
@@ -62,12 +68,20 @@ class ZvideoService:
         return conn
 
     def _pace(self):
-        """控制豆瓣请求频率：两次查询之间至少间隔 query_interval 秒。"""
+        """控制豆瓣请求频率：两次请求之间至少间隔 query_interval 秒，并叠加 0~30% 随机抖动。"""
         if self.interval <= 0 or not self._last_query_at:
             return
-        wait = self.interval - (time.time() - self._last_query_at)
+        target = self.interval + random.uniform(0, self.interval * 0.3)
+        wait = target - (time.time() - self._last_query_at)
         if wait > 0:
             time.sleep(wait)
+
+    def _mark_request(self):
+        self._last_query_at = time.time()
+        self.query_count += 1
+
+    def _budget_exhausted(self) -> bool:
+        return self.max_queries > 0 and self.query_count >= self.max_queries
 
     def get_douban_info_by_name(self, title):
         if self.client is None:
@@ -77,8 +91,7 @@ class ZvideoService:
         try:
             subject_name, subject_id, score = self.client.search_subject(title=title)
         finally:
-            self._last_query_at = time.time()
-            self.query_count += 1
+            self._mark_request()
         self.log.info(f"查询到：subject_name: {subject_name}, subject_id: {subject_id}, score: {score}")
         return subject_name, subject_id, score
 
@@ -91,6 +104,7 @@ class ZvideoService:
     def set_douban_watching(self):
         message = []
         items = []
+        self._budget_hit = False
         conn = self._connect()
         try:
             cur = conn.cursor()
@@ -118,6 +132,10 @@ class ZvideoService:
                     self.log.info(f"已处理过: {title}，跳过...")
                     continue
                 if douban_id == 0:
+                    if self._budget_exhausted():
+                        self._budget_hit = True
+                        self.log.info(f"已达单次请求上限 {self.max_queries}，剩余条目的豆瓣搜索留到下次任务")
+                        break
                     try:
                         _, douban_id, _ = self.get_douban_info_by_name(title)
                     except DoubanError as e:
@@ -132,7 +150,12 @@ class ZvideoService:
 
         synced = failed = 0
         if not self._aborted:
-            for title, douban_id in items:
+            for i, (title, douban_id) in enumerate(items):
+                if self._budget_exhausted():
+                    self._budget_hit = True
+                    self.log.info(f"已达单次请求上限 {self.max_queries}，剩余 {len(items) - i} 条状态同步留到下次任务")
+                    break
+                self._pace()
                 try:
                     ret = self.client.set_watching_status(
                         subject_id=douban_id, status=STATUS_WATCHING, private=True
@@ -140,6 +163,8 @@ class ZvideoService:
                 except DoubanError as e:
                     self._handle_abort(e)
                     break
+                finally:
+                    self._mark_request()
                 if ret:
                     store.cache_set(title, STATUS_WATCHING)
                     synced += 1
@@ -150,12 +175,13 @@ class ZvideoService:
                     self.log.error(f"title: {title}, douban_id: {douban_id}，标记在看失败")
                     message.append(f"{title}，***标记在看失败***")
         return {"type": "watching", "synced": synced, "failed": failed, "pending": len(items),
-                "aborted": self._aborted, "message": message}
+                "aborted": self._aborted, "budget_exhausted": self._budget_hit, "message": message}
 
     # ---------------- 同步已看 ----------------
     def set_douban_done(self):
         message = []
         items = []
+        self._budget_hit = False
         conn = self._connect()
         try:
             cur = conn.cursor()
@@ -182,6 +208,10 @@ class ZvideoService:
                     self.log.info(f"已处理过: {title}，跳过...")
                     continue
                 if douban_id == 0:
+                    if self._budget_exhausted():
+                        self._budget_hit = True
+                        self.log.info(f"已达单次请求上限 {self.max_queries}，剩余条目的豆瓣搜索留到下次任务")
+                        break
                     try:
                         _, douban_id, _ = self.get_douban_info_by_name(title)
                     except DoubanError as e:
@@ -196,7 +226,12 @@ class ZvideoService:
 
         synced = failed = 0
         if not self._aborted:
-            for title, douban_id in items:
+            for i, (title, douban_id) in enumerate(items):
+                if self._budget_exhausted():
+                    self._budget_hit = True
+                    self.log.info(f"已达单次请求上限 {self.max_queries}，剩余 {len(items) - i} 条状态同步留到下次任务")
+                    break
+                self._pace()
                 try:
                     ret = self.client.set_watching_status(
                         subject_id=douban_id, status=STATUS_DONE, private=True
@@ -204,6 +239,8 @@ class ZvideoService:
                 except DoubanError as e:
                     self._handle_abort(e)
                     break
+                finally:
+                    self._mark_request()
                 if ret:
                     store.cache_set(title, STATUS_DONE)
                     synced += 1
@@ -214,18 +251,24 @@ class ZvideoService:
                     self.log.error(f"title: {title}, douban_id: {douban_id}，标记已看失败")
                     message.append(f"{title}，***标记已看失败***")
         return {"type": "done", "synced": synced, "failed": failed, "pending": len(items),
-                "aborted": self._aborted, "message": message}
+                "aborted": self._aborted, "budget_exhausted": self._budget_hit, "message": message}
 
     def sync_douban_status(self):
         r1 = self.set_douban_watching()
         if self._aborted:
-            return {"watching": r1, "done": None, "aborted": True, "message": r1["message"]}
+            return {"watching": r1, "done": None, "aborted": True, "budget_exhausted": self._budget_hit,
+                    "message": r1["message"]}
+        if r1.get("budget_exhausted"):
+            self.log.info("本轮已达单次请求上限，已看同步留到下次任务")
+            return {"watching": r1, "done": None, "aborted": False, "budget_exhausted": True,
+                    "message": r1["message"]}
         r2 = self.set_douban_done()
         msgs = r1["message"] + r2["message"]
         self.log.info(
             f"观影状态同步完成：在看 {r1['synced']} 条（失败 {r1['failed']}），已看 {r2['synced']} 条（失败 {r2['failed']}）"
         )
-        return {"watching": r1, "done": r2, "aborted": self._aborted, "message": msgs}
+        return {"watching": r1, "done": r2, "aborted": self._aborted,
+                "budget_exhausted": bool(r1.get("budget_exhausted") or r2.get("budget_exhausted")), "message": msgs}
 
     # ---------------- 豆瓣评分 ----------------
     def fill_douban_score(self):
@@ -296,6 +339,11 @@ class ZvideoService:
                     continue
 
                 old_score = douban_score
+                if self._budget_exhausted():
+                    self._budget_hit = True
+                    remaining = total - idx
+                    self.log.info(f"已达单次请求上限 {self.max_queries}，剩余 {remaining} 条评分更新留到下次任务")
+                    break
                 try:
                     _, _, score = self.get_douban_info_by_name(title)
                 except DoubanError as e:
@@ -340,10 +388,13 @@ class ZvideoService:
 
         if self._aborted:
             self.log.error(f"豆瓣评分更新中止（{self._abort_reason}），剩余 {remaining} 条下次继续")
+        elif self._budget_hit:
+            self.log.info(f"豆瓣评分更新到单次请求上限：更新 {updated} 条，剩余 {remaining} 条留到下次任务")
         else:
             self.log.info(f"豆瓣评分更新结束：更新 {updated} 条，无变化 {unchanged} 条，未找到 {not_found} 条，跳过 {skipped} 条")
         return {"type": "fill_score", "updated": updated, "unchanged": unchanged, "not_found": not_found,
-                "skipped": skipped, "remaining": remaining, "aborted": self._aborted, "message": message}
+                "skipped": skipped, "remaining": remaining, "aborted": self._aborted,
+                "budget_exhausted": self._budget_hit, "message": message}
 
     def _apply_score(self, expression: str, skip_zero: bool = True):
         """把 meta_info 里的分数写回 score 列。expression 为 SQL 取值表达式。"""

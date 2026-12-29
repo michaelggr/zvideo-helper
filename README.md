@@ -31,17 +31,40 @@
   - 同时兼容标准路径 `/update`、`/get/<uuid>`
 - 浏览器 CookieCloud 插件里的服务地址**不用改**：默认 compose 继续监听 `43000`，路径仍是 `/cookiecloud`
 - 客户端：读取 `/data/cookies/<KEY>.json` → `md5(KEY-PASSWORD)[:16]` 派生的 CryptoJS 密钥解密（兼容 `legacy` 与 `aes-128-cbc-fixed`）→ 直接按 `cookie_data` 结构化汇总 `douban.com` 的 Cookie（不再用 `SimpleCookie` 解析，避免特殊字符字段被截断）
-- 每次任务开始都会重新读取最新上传的 Cookie，并访问一次豆瓣首页刷新 `ck`
+- 每次任务按「手动 Cookie > 服务端会话 > CookieCloud 种子」的优先级取 Cookie（详见下一节）
+
+## 豆瓣登录态：服务端会话 + 低频保活（v1.1.0）
+
+先说结论：**豆瓣没有公开的“续期 cookie”接口**。`dbcl2` 是登录时下发的凭证（浏览器里约 30 天过期），`ck` 是会话级短令牌；CookieCloud 只是把浏览器里的 Cookie 搬过来，**浏览器不开就不会更新**，它本身并不能保证续期。所以本服务做了三件事，把“每天开浏览器”降成“失效时重新登录一次”：
+
+1. **服务端会话自持**：首次（或换号）从 CookieCloud 导入一份种子到 `/data/session.json`，之后任务只读服务端会话。CookieCloud 不可用（浏览器没开、文件被删、解密失败）时照常工作。
+2. **自动吸收 Set-Cookie**：每次和豆瓣交互（搜索 / 写状态 / 保活）都会把响应里的新 Cookie（`ck`、`bid`、`ll`、`frodotk`、`dbcl2` 等）合并回会话；已有 `ck` 时不再额外访问首页。
+3. **低频保活**：每天 09:23 起随机延后最多 1 小时，**仅当最近 `keepalive_interval_hours`（默认 24 小时，最小 6 小时）内没有任何豆瓣请求时**，才访问一次 `https://www.douban.com/mine/` 检查登录态（302 → `/people/<uid>/` 为有效）。也就是说通常**每天至多 1 个请求**；当天任务本身已经访问过豆瓣则完全跳过。检测到失效 → 标记失效、暂停任务、面板提示 + 可选 Webhook；检测到风控 → 冷却 6 小时不重试。浏览器重新登录后 CookieCloud 上传的新 `dbcl2` 会被自动识别并替换会话，也可以把浏览器 Cookie 整段粘贴到面板「豆瓣 Cookie」（优先于会话）。
+
+**稳定性预期（实话）**：只要豆瓣服务端 session 不主动作废（修改密码、退出登录、触发风控），活跃访问下可维持较长时间。`dbcl2` 的 30 天是浏览器端过期时间，服务端是否仍认由豆瓣决定，本服务**不会**因本地到期就丢弃 Cookie，而是继续低频探活；面板显示的“到期/剩余天数”仅作参考，真正以「检测登录态」结果为准。真失效时没有绕过办法，只能重新登录一次（这正是豆瓣安全机制本身）。
+
+**降低风控**：写“在看/已看”请求同样按 `query_interval` 限速并加 0~30% 随机抖动；单次任务最多 `max_queries_per_run`（默认 120）个请求，超出自动顺延到下次；风控冷却随连续触发递增（30 分钟 → 2 小时 → 6 小时 → 12 小时）；登录失效后直接暂停任务，不做无效重试。
 
 ## 相比原插件的改进
 
 1. **修复 `malformed JSON` 崩溃**：原插件写回评分时 `JSON_EXTRACT(meta_info, ...)` 遇到任意一条非法 JSON 就整个任务失败；现在逐条解析容错 + `json_valid()` 保护。
-2. **豆瓣风控保护**：识别 403 / 验证码 / `sec.douban.com` 异常页，立即中止本轮并进入 30 分钟冷却，不会继续把上千条请求打出去（原插件失败后仍会继续刷）；日志明确写出剩余条数，下次续跑。
+2. **豆瓣风控保护**：识别 403 / 验证码 / `sec.douban.com` 异常页，立即中止本轮并冷却（30 分钟起逐次递增），不会继续把上千条请求打出去（原插件失败后仍会继续刷）；日志明确写出剩余条数，下次续跑。
 3. **标题匹配校验**：原插件搜索后无脑取第一条结果，曾把「尸兄 第 1 季」匹配成《行尸之惧 第一季》、《灵境行者 第 1 季》匹配成《火线 第一季》。现在会归一化标题（中文数字/标点/空格），按“完全相同 > 互为包含 > 相似度 ≥ 0.75”挑选，匹配不上就跳过并记录候选，宁缺毋滥。
-4. **请求节奏控制**：原插件每次固定 `sleep(10)`；本服务按 `query_interval`（默认 10 秒）控制两次请求的最小间隔，不再无谓多等，也可在界面调整。
-5. **Cookie 状态可视化**：面板直接显示浏览器最近上传时间、CookieCloud 数据时间、是否包含 `dbcl2` 登录态，并可一键「测试豆瓣 Cookie」。
-6. **配置与缓存无损迁移**：`config.json` 与原插件配置字段同名同义，`cache.json` 与原 `plugindata` 一致。
-7. **直连豆瓣**：原 MoviePilot 容器通过 `PROXY_HOST=http://192.168.0.14:7890` 走代理访问豆瓣，出口 IP 被豆瓣风控后几乎全部搜索失败；本服务默认直连（NAS 家庭宽带出口），实测搜索恢复正常。如确需代理可在 compose 里自行加 `HTTP_PROXY`/`HTTPS_PROXY`。
+4. **请求节奏控制**：原插件每次固定 `sleep(10)` 且写“在看/已看”时连发不做间隔；本服务对搜索和写状态**所有**豆瓣请求统一按 `query_interval`（默认 10 秒）+ 0~30% 随机抖动限速，并支持单次任务请求上限与超额顺延。
+5. **不依赖浏览器的 Cookie 会话**：服务端保存 Cookie、自动吸收 Set-Cookie、每日至多 1 次低频探活、失效/风控自动停并提醒（见上一节）。
+6. **Cookie 状态可视化**：面板显示登录态（有效/失效/尚未检测）、UID、`dbcl2` 到期参考、上次豆瓣访问、上次保活结果，并可一键「检测登录态」「测试豆瓣 Cookie」。
+7. **配置与缓存无损迁移**：`config.json` 与原插件配置字段同名同义，`cache.json` 与原 `plugindata` 一致。
+8. **直连豆瓣**：原 MoviePilot 容器通过 `PROXY_HOST=http://192.168.0.14:7890` 走代理访问豆瓣，出口 IP 被豆瓣风控后几乎全部搜索失败；本服务默认直连（NAS 家庭宽带出口），实测搜索恢复正常。如确需代理可在 compose 里自行加 `HTTP_PROXY`/`HTTPS_PROXY`。
+
+### 新增配置项（不影响原插件字段）
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `query_interval` | 10 | 两次豆瓣请求的基础间隔秒数（另加 0~30% 随机抖动） |
+| `max_queries_per_run` | 120 | 单次任务最多发出的豆瓣请求数，0 表示不限；超出部分下次继续 |
+| `keepalive_enabled` | true | 是否开启每日低频登录态保活 |
+| `keepalive_interval_hours` | 24 | 保活最小间隔（小时，最小 6）；期间有过任何豆瓣访问就跳过 |
+| `webhook_url` | 空 | 开启通知时的 Webhook 地址（POST `{title,text}`），登录失效/恢复时也会发 |
 
 ## 部署（极空间 ZSpace）
 
@@ -61,7 +84,8 @@ docker compose up -d --build
 | --- | --- |
 | `config.json` | 配置（字段同插件 config + cookiecloud 配置） |
 | `cache.json` | 已处理条目缓存（title → `do`/`collect`），等价于原 `plugindata.zvideohelper` |
-| `cookies/<KEY>.json` | 浏览器 CookieCloud 插件上传的加密数据 |
+| `cookies/<KEY>.json` | 浏览器 CookieCloud 插件上传的加密数据（仅首次/换号时作种子） |
+| `session.json` | 服务端豆瓣会话（Cookie、登录态、dbcl2 到期参考、保活记录） |
 | `state.json` | 最近运行结果 |
 | `logs/app.log` | 运行日志（5MB×5 轮转） |
 
@@ -72,10 +96,11 @@ zvideo-helper/
 ├── app/
 │   ├── main.py          # Flask 入口：页面 / API / CookieCloud 服务端
 │   ├── config.py        # 配置读写（含环境变量兼容）
-│   ├── cookiecloud.py   # CookieCloud 服务端存储 + 客户端解密/取豆瓣 Cookie
-│   ├── douban.py        # 豆瓣搜索 / 写观影状态 / 风控识别
-│   ├── zvideo.py        # 极影视数据库读写（原插件核心逻辑）
-│   ├── runner.py        # 任务串行执行、状态汇总、通知
+│   ├── cookiecloud.py   # CookieCloud 服务端存储 + 客户端解密/取豆瓣 Cookie（种子/换号识别）
+│   ├── session.py       # 服务端豆瓣会话持久化（/data/session.json）与登录态摘要
+│   ├── douban.py        # 豆瓣搜索 / 写观影状态 / 登录态检测 / 风控识别
+│   ├── zvideo.py        # 极影视数据库读写（含限速抖动与单次请求上限）
+│   ├── runner.py        # 任务串行执行、低频保活、状态汇总、通知
 │   ├── scheduler.py     # APScheduler 定时
 │   ├── store.py         # cache.json / state.json
 │   ├── logutil.py       # 日志
