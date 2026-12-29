@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>极影视助手 · 单功能版</title>
+<style>
+  :root{
+    --bg:#f4f6fb; --card:#ffffff; --text:#1c2430; --muted:#6b7787; --line:#e3e8f0;
+    --accent:#3b6ef6; --accent-soft:#eaf0ff; --ok:#14875a; --ok-bg:#e5f6ee;
+    --warn:#9a6700; --warn-bg:#fff4d6; --err:#c0392b; --err-bg:#fdecea;
+    --code-bg:#0f1724; --code-text:#cfe3ff; --shadow:0 6px 24px rgba(23,43,77,.07);
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0f131a; --card:#171d27; --text:#e6ecf3; --muted:#93a1b3; --line:#27303d;
+      --accent:#6b93ff; --accent-soft:#1c2946; --ok:#4fd39a; --ok-bg:#123326;
+      --warn:#f0c36d; --warn-bg:#3a2e12; --err:#ff7b6e; --err-bg:#3b1a17;
+      --code-bg:#0b0f16; --code-text:#cfe3ff; --shadow:0 6px 24px rgba(0,0,0,.35);
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  .wrap{max-width:1120px;margin:0 auto;padding:24px 18px 60px}
+  header{display:flex;align-items:center;gap:14px;margin-bottom:20px;flex-wrap:wrap}
+  .logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#3b6ef6,#22c1a4);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:18px;letter-spacing:-1px}
+  h1{font-size:20px;margin:0}
+  .sub{color:var(--muted);font-size:12.5px}
+  .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}
+  .pill.ok{background:var(--ok-bg);color:var(--ok)}
+  .pill.err{background:var(--err-bg);color:var(--err)}
+  .pill.warn{background:var(--warn-bg);color:var(--warn)}
+  .pill.muted{background:var(--accent-soft);color:var(--muted)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-bottom:16px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;box-shadow:var(--shadow)}
+  .card h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 10px;font-weight:600}
+  .kv{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-bottom:1px dashed var(--line);font-size:13px}
+  .kv:last-child{border-bottom:none}
+  .kv .k{color:var(--muted);flex:0 0 auto}
+  .kv .v{text-align:right;word-break:break-all}
+  .big{font-size:22px;font-weight:700}
+  .actions{display:flex;flex-wrap:wrap;gap:10px;margin:6px 0 16px}
+  button{border:none;border-radius:10px;padding:9px 16px;font-size:13.5px;font-weight:600;cursor:pointer;background:var(--accent);color:#fff;transition:.15s}
+  button:hover{filter:brightness(1.08)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  button.ghost{background:var(--accent-soft);color:var(--accent)}
+  button.danger{background:var(--err-bg);color:var(--err)}
+  .cols{display:grid;grid-template-columns:1.05fr .95fr;gap:16px}
+  @media (max-width:900px){.cols{grid-template-columns:1fr}}
+  form .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media (max-width:600px){form .row{grid-template-columns:1fr}}
+  label{display:block;font-size:12.5px;color:var(--muted);margin:10px 0 4px}
+  input[type=text],input[type=number],input[type=password]{width:100%;padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--text);font-size:13px;outline:none}
+  input[type=text]:focus,input[type=number]:focus,input[type=password]:focus{border-color:var(--accent)}
+  .switch{display:flex;align-items:center;gap:8px;margin:9px 0;font-size:13.5px;cursor:pointer}
+  .switch input{width:16px;height:16px;accent-color:var(--accent)}
+  .hint{font-size:12px;color:var(--muted);margin-top:4px}
+  pre#log{background:var(--code-bg);color:var(--code-text);border-radius:12px;padding:12px 14px;font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;max-height:420px;overflow:auto;white-space:pre-wrap;word-break:break-all;margin:0}
+  .logbar{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+  .toast{position:fixed;right:20px;bottom:20px;background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow);border-radius:12px;padding:10px 16px;font-size:13px;opacity:0;transform:translateY(8px);transition:.2s;pointer-events:none;z-index:99;max-width:420px}
+  .toast.show{opacity:1;transform:none}
+  a{color:var(--accent);text-decoration:none}
+  details summary{cursor:pointer;color:var(--muted);font-size:12.5px;margin-top:8px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">极</div>
+    <div style="flex:1">
+      <h1>极影视助手 <span class="sub">· 单功能版 v{{ version }}</span></h1>
+      <div class="sub">极影视 ↔ 豆瓣 观影状态 / 评分同步 · 内置 CookieCloud 接收端</div>
+    </div>
+    <span id="runBadge" class="pill ok">空闲</span>
+  </header>
+
+  <div id="alertBox"></div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>运行状态</h2>
+      <div class="kv"><span class="k">当前状态</span><span class="v" id="stRun">—</span></div>
+      <div class="kv"><span class="k">下次定时</span><span class="v" id="stNext">—</span></div>
+      <div class="kv"><span class="k">上次运行</span><span class="v" id="stLast">—</span></div>
+      <div class="kv"><span class="k">已处理缓存</span><span class="v" id="stCache">—</span></div>
+      <div class="hint" id="stLastSummary" style="margin-top:8px"></div>
+    </div>
+    <div class="card">
+      <h2>豆瓣 Cookie（CookieCloud）</h2>
+      <div class="kv"><span class="k">状态</span><span class="v" id="ckState">—</span></div>
+      <div class="kv"><span class="k">来源</span><span class="v" id="ckSource">—</span></div>
+      <div class="kv"><span class="k">字段</span><span class="v" id="ckNames">—</span></div>
+      <div class="kv"><span class="k">浏览器最近上传</span><span class="v" id="ckMtime">—</span></div>
+      <div class="kv"><span class="k">扩展数据时间</span><span class="v" id="ckUpdated">—</span></div>
+      <div class="actions" style="margin:10px 0 0">
+        <button class="ghost" onclick="testCookie(this)">测试豆瓣 Cookie</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>极影视数据库</h2>
+      <div class="kv"><span class="k">路径</span><span class="v" id="dbPath">—</span></div>
+      <div class="kv"><span class="k">影片条目</span><span class="v" id="dbRows">—</span></div>
+      <div class="kv"><span class="k">已有豆瓣评分</span><span class="v" id="dbFilled">—</span></div>
+      <div class="kv"><span class="k">当前评分&gt;0</span><span class="v" id="dbScore">—</span></div>
+      <div class="kv"><span class="k">文件更新时间</span><span class="v" id="dbMtime">—</span></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h2>立即执行</h2>
+    <div class="actions" style="margin:0">
+      <button onclick="runTask('all')">完整任务</button>
+      <button class="ghost" onclick="runTask('sync_status')">同步在看/已看至豆瓣</button>
+      <button class="ghost" onclick="runTask('use_douban_score')">更新并使用豆瓣评分</button>
+      <button class="ghost" onclick="runTask('use_tmdb_score')">恢复 TMDB 评分</button>
+    </div>
+    <div class="hint">「完整任务」= 原插件定时任务：同步观影状态 + 更新并使用豆瓣评分（若配置里关闭了某项则不会执行）。</div>
+  </div>
+
+  <div class="cols">
+    <div class="card">
+      <h2>配置（与 MoviePilot 插件保持一致）</h2>
+      <form id="cfgForm" onsubmit="return saveConfig(event)">
+        <label class="switch"><input type="checkbox" id="c_enabled"> 启用插件（注册定时任务）</label>
+        <label class="switch"><input type="checkbox" id="c_sync"> 同步在看/已看至豆瓣</label>
+        <label class="switch"><input type="checkbox" id="c_usedouban"> 使用豆瓣评分（关闭则用 TMDB 评分）</label>
+        <label class="switch"><input type="checkbox" id="c_notify"> 开启通知（Webhook）</label>
+        <div class="row">
+          <div>
+            <label>执行周期（cron，5 段，Asia/Shanghai）</label>
+            <input type="text" id="c_cron" placeholder="0 0 * * *">
+          </div>
+          <div>
+            <label>豆瓣评分更新周期（天，0 不更新）</label>
+            <input type="number" id="c_days" min="0" step="1">
+          </div>
+          <div>
+            <label>豆瓣请求间隔（秒）</label>
+            <input type="number" id="c_interval" min="0" step="1">
+          </div>
+          <div>
+            <label>极影视数据库路径</label>
+            <input type="text" id="c_dbpath" placeholder="/zvideo/zvideo.db">
+          </div>
+        </div>
+        <label>豆瓣 Cookie（留空则从 CookieCloud 获取；填了则优先用手动值）</label>
+        <input type="text" id="c_cookie" placeholder="留空 = 使用 CookieCloud">
+        <label>通知 Webhook 地址（开启通知时 POST {title,text}）</label>
+        <input type="text" id="c_webhook" placeholder="http://192.168.0.14:32772/wecomchan?sendkey=...&msg={msg}&msg_type=text">
+        <details>
+          <summary>CookieCloud 设置（KEY / PASSWORD / 服务器）</summary>
+          <div class="row">
+            <div>
+              <label>KEY（uuid）</label>
+              <input type="text" id="c_cckey">
+            </div>
+            <div>
+              <label>PASSWORD（留空表示不修改）</label>
+              <input type="password" id="c_ccpwd" placeholder="••••••••">
+            </div>
+          </div>
+          <label>服务器地址（关闭「本地模式」时才会用到）</label>
+          <input type="text" id="c_cchost">
+          <label class="switch"><input type="checkbox" id="c_cclocal"> 本地模式（浏览器插件直接上传到本服务）</label>
+        </details>
+        <div class="actions" style="margin-top:14px;margin-bottom:0">
+          <button type="submit">保存配置</button>
+          <button type="button" class="ghost" onclick="reloadConfig()">重新读取</button>
+        </div>
+        <div class="hint" id="saveHint"></div>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="logbar">
+        <h2 style="margin:0">运行日志</h2>
+        <label class="switch" style="margin:0;font-size:12px"><input type="checkbox" id="autoLog" checked> 自动刷新</label>
+      </div>
+      <pre id="log">加载中…</pre>
+      <div class="hint">CookieCloud 地址：<code>http://&lt;本机IP&gt;:43000/cookiecloud</code>（与原来一致，浏览器插件无需改动）</div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+let STATUS = null;
+let cfgLoaded = false;
+
+function toast(msg, ms=2600){
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._t); t._t = setTimeout(()=>t.classList.remove('show'), ms);
+}
+function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function $(id){ return document.getElementById(id); }
+
+async function fetchStatus(){
+  try{
+    const r = await fetch('/api/status', {cache:'no-store'});
+    STATUS = await r.json();
+    renderStatus();
+  }catch(e){ console.error(e); }
+}
+
+function renderStatus(){
+  const s = STATUS; if(!s) return;
+  const st = s.state || {};
+  const badge = $('runBadge');
+  if(s.running){ badge.className='pill warn'; badge.textContent='运行中：' + (s.task_labels[st.running_task]||st.running_task||''); }
+  else { badge.className='pill ok'; badge.textContent='空闲'; }
+
+  $('stRun').textContent = s.running ? ('运行中（'+(st.running_since||'')+' 开始）') : '空闲';
+  $('stNext').textContent = s.scheduler && s.scheduler.enabled ? (s.scheduler.error || s.next_run || '未排程') : '未启用';
+  const lr = st.last_run;
+  if(lr){
+    $('stLast').textContent = (lr.finished||lr.started) + ' · ' + (lr.ok ? '成功' : '失败');
+    $('stLastSummary').innerHTML = (lr.summary||[]).map(x=>'· '+esc(x)).join('<br>') +
+      (lr.error ? '<br><span style="color:var(--err)">错误：'+esc(lr.error)+'</span>' : '');
+  } else { $('stLast').textContent='暂无'; $('stLastSummary').textContent=''; }
+  $('stCache').textContent = s.cache_size + ' 条';
+
+  const ck = s.cookie || {};
+  const meta = ck.meta || {};
+  if(ck.ok){
+    $('ckState').innerHTML = '<span class="pill '+(meta.has_dbcl2?'ok':'warn')+'">'+(meta.has_dbcl2?'正常（含 dbcl2 登录态）':'缺少 dbcl2，可能已失效')+'</span>';
+    $('ckSource').textContent = ck.source === 'manual' ? '手动配置' : (ck.source === 'local' ? 'CookieCloud 本地数据' : 'CookieCloud 远程');
+    $('ckNames').textContent = (meta.cookie_names||[]).join(', ');
+    $('ckMtime').textContent = meta.file_mtime_str || '—';
+    $('ckUpdated').textContent = meta.update_time || '—';
+  } else {
+    $('ckState').innerHTML = '<span class="pill err">不可用</span>';
+    $('ckSource').textContent = '—';
+    $('ckNames').textContent = ck.error || '—';
+    $('ckMtime').textContent = (ck.cookiecloud && ck.cookiecloud.mtime_str) || '—';
+    $('ckUpdated').textContent = '—';
+  }
+
+  const db = s.db || {};
+  $('dbPath').textContent = db.db_path || '—';
+  $('dbRows').textContent = db.exists ? (db.title_rows!=null?db.title_rows:'?') + ' 条' : '文件不存在';
+  $('dbFilled').textContent = db.douban_score_filled!=null ? db.douban_score_filled + ' 条' : '—';
+  $('dbScore').textContent = db.score_positive!=null ? db.score_positive + ' 条' : '—';
+  $('dbMtime').textContent = db.mtime_str || '—';
+
+  let alerts = '';
+  if(s.blocked){
+    alerts += '<div class="card" style="border-color:var(--err);margin-bottom:14px"><b style="color:var(--err)">豆瓣风控冷却中</b>：'+esc(s.blocked_reason||'')+'<div class="hint">已自动暂停请求，冷却约 30 分钟；可稍后手动重试，期间请勿频繁刷新搜索。</div></div>';
+  }
+  if(lr && lr.warnings && lr.warnings.length){
+    alerts += '<div class="card" style="border-color:var(--warn);margin-bottom:14px"><b style="color:var(--warn)">提示</b><br>'+lr.warnings.map(esc).join('<br>')+'</div>';
+  }
+  $('alertBox').innerHTML = alerts;
+
+  if(!cfgLoaded && s.config){ fillConfig(s.config); cfgLoaded = true; }
+}
+
+function fillConfig(c){
+  const cc = c.cookiecloud || {};
+  $('c_enabled').checked = !!c.enabled;
+  $('c_sync').checked = !!c.sync_douban_status;
+  $('c_usedouban').checked = !!c.use_douban_score;
+  $('c_notify').checked = !!c.notify;
+  $('c_cron').value = c.cron || '';
+  $('c_days').value = c.douban_score_update_days;
+  $('c_interval').value = c.query_interval;
+  $('c_dbpath').value = c.db_path || '';
+  $('c_cookie').value = '';
+  $('c_cookie').placeholder = c.cookie_set ? '已手动配置（留空保持不变）' : '留空 = 使用 CookieCloud';
+  $('c_webhook').value = c.webhook_url || '';
+  $('c_cckey').value = cc.key || '';
+  $('c_ccpwd').value = '';
+  $('c_ccpwd').placeholder = cc.password_set ? '已设置（留空不修改）' : '未设置';
+  $('c_cchost').value = cc.host || '';
+  $('c_cclocal').checked = cc.enable_local !== false;
+}
+
+async function reloadConfig(){
+  const r = await fetch('/api/config', {cache:'no-store'});
+  const c = await r.json();
+  fillConfig(c); toast('已重新读取配置');
+}
+
+async function saveConfig(ev){
+  ev.preventDefault();
+  const payload = {
+    enabled: $('c_enabled').checked,
+    sync_douban_status: $('c_sync').checked,
+    use_douban_score: $('c_usedouban').checked,
+    notify: $('c_notify').checked,
+    cron: $('c_cron').value.trim(),
+    douban_score_update_days: parseInt($('c_days').value||'0',10),
+    query_interval: parseFloat($('c_interval').value||'10'),
+    db_path: $('c_dbpath').value.trim(),
+    webhook_url: $('c_webhook').value.trim(),
+    cookiecloud: {
+      key: $('c_cckey').value.trim(),
+      password: $('c_ccpwd').value,
+      host: $('c_cchost').value.trim(),
+      enable_local: $('c_cclocal').checked
+    }
+  };
+  const ck = $('c_cookie').value.trim();
+  if(ck) payload.cookie = ck;
+  const r = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+  const j = await r.json();
+  if(j.ok){ toast('配置已保存并生效'); cfgLoaded=false; $('saveHint').textContent='已保存 '+new Date().toLocaleTimeString(); fetchStatus(); }
+  else { toast('保存失败：'+(j.error||'')); }
+  return false;
+}
+
+async function runTask(task){
+  const r = await fetch('/api/run', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({task})});
+  const j = await r.json();
+  toast(j.message || (j.ok?'已开始':'启动失败'));
+  fetchStatus();
+}
+
+async function testCookie(btn){
+  if(btn){ btn.disabled = true; btn.textContent = '测试中…'; }
+  try{
+    const r = await fetch('/api/test_cookie', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({keyword:'活着'})});
+    const j = await r.json();
+    if(j.ok) toast('Cookie 正常：搜索《'+j.keyword+'》→ '+j.subject_name+'（subject '+j.subject_id+'，评分 '+j.score+'）', 4200);
+    else toast('测试失败：'+(j.error||'未知错误'), 4200);
+  }catch(e){ toast('测试请求异常：'+e); }
+  if(btn){ btn.disabled = false; btn.textContent = '测试豆瓣 Cookie'; }
+  fetchStatus();
+}
+
+async function fetchLogs(){
+  if(!$('autoLog').checked) return;
+  try{
+    const r = await fetch('/api/logs?lines=300', {cache:'no-store'});
+    const j = await r.json();
+    const el = $('log');
+    const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
+    el.textContent = j.text || '（暂无日志）';
+    if(atBottom) el.scrollTop = el.scrollHeight;
+  }catch(e){}
+}
+
+fetchStatus();
+fetchLogs();
+setInterval(fetchStatus, 3000);
+setInterval(fetchLogs, 3000);
+</script>
+</body>
+</html>

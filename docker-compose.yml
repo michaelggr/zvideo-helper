@@ -1,0 +1,21 @@
+services:
+  zvideo-helper:
+    build: .
+    image: zvideo-helper:latest
+    container_name: zvideo-helper
+    restart: unless-stopped
+    ports:
+      - "43000:8000"   # Web 管理界面 + CookieCloud 接收端（沿用原 MoviePilot 的 43000 端口，浏览器插件无需改）
+      - "23002:8000"   # 可选：沿用原 MoviePilot API 端口
+    environment:
+      - TZ=Asia/Shanghai
+      - DATA_DIR=/data
+    volumes:
+      - ./data:/data
+      # 极空间「极影视」数据库（只读挂载也可，但插件需要回写评分，故读写挂载）
+      - /zspace/zsrp/sqlite/zvideo:/zvideo
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

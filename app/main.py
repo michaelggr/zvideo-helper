@@ -1,0 +1,211 @@
+"""Web 入口：管理界面 + JSON API + CookieCloud 兼容服务端。"""
+import gzip
+import json
+import os
+import time
+from pathlib import Path
+
+from flask import Flask, abort, jsonify, render_template, request
+
+from . import __version__, config, cookiecloud, logutil, runner
+from .logutil import setup as _log_setup
+from .scheduler import Scheduler
+
+logger = _log_setup()
+scheduler = Scheduler()
+
+
+def _read_json_body():
+    """支持 gzip 的 JSON 请求体（CookieCloud 浏览器扩展会用 gzip）。"""
+    raw = request.get_data() or b""
+    enc = (request.headers.get("Content-Encoding") or "").lower()
+    if "gzip" in enc and raw:
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            pass
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+
+
+def create_app():
+    config.load()
+    logutil.setup()
+
+    app = Flask(
+        __name__,
+        template_folder=str(Path(__file__).resolve().parent / "templates"),
+    )
+    app.json.ensure_ascii = False
+
+    # ---------------- 页面 ----------------
+    @app.get("/")
+    def index():
+        return render_template("index.html", version=__version__)
+
+    @app.get("/healthz")
+    def healthz():
+        return jsonify({"ok": True, "version": __version__})
+
+    # ---------------- 管理 API ----------------
+    @app.get("/api/status")
+    def api_status():
+        return jsonify(runner.build_status())
+
+    @app.get("/api/config")
+    def api_get_config():
+        return jsonify(config.masked_config())
+
+    @app.post("/api/config")
+    def api_set_config():
+        body = request.get_json(silent=True) or {}
+        patch = {}
+        bool_fields = ("enabled", "notify", "sync_douban_status", "clean_cache",
+                       "use_douban_score", "onlyonce")
+        for k in bool_fields:
+            if k in body:
+                patch[k] = bool(body[k])
+        if "cron" in body:
+            patch["cron"] = str(body["cron"] or "").strip()
+        if "db_path" in body:
+            patch["db_path"] = str(body["db_path"] or "").strip() or "/zvideo/zvideo.db"
+        if "douban_score_update_days" in body:
+            try:
+                patch["douban_score_update_days"] = max(0, int(body["douban_score_update_days"] or 0))
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "豆瓣评分更新周期必须是整数"}), 400
+        if "query_interval" in body:
+            try:
+                patch["query_interval"] = max(0.0, float(body["query_interval"] if body["query_interval"] not in (None, "") else 10))
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "请求间隔必须是数字"}), 400
+        if "webhook_url" in body:
+            patch["webhook_url"] = str(body["webhook_url"] or "").strip()
+        if "cookie" in body:
+            v = body["cookie"]
+            patch["cookie"] = str(v).strip() if v and str(v).strip() else None
+        if isinstance(body.get("cookiecloud"), dict):
+            cc = {}
+            for k in ("key", "password", "host"):
+                if k in body["cookiecloud"]:
+                    v = str(body["cookiecloud"][k] or "").strip()
+                    if k == "password" and v == "":
+                        continue  # 空密码表示不修改
+                    cc[k] = v
+            if "enable_local" in body["cookiecloud"]:
+                cc["enable_local"] = bool(body["cookiecloud"]["enable_local"])
+            patch["cookiecloud"] = cc
+
+        cfg = config.update(patch)
+
+        # 兼容原插件「立即运行一次」：保存时若勾选 onlyonce 就马上跑一轮并自动关掉
+        if cfg.get("onlyonce"):
+            config.update({"onlyonce": False})
+            runner.run_task("all")
+        # cron / enabled 变了就重载定时器
+        try:
+            scheduler.reload()
+        except Exception as e:  # noqa
+            logger.error(f"重载定时任务失败：{e}")
+        return jsonify({"ok": True, "config": config.masked_config(config.get())})
+
+    @app.post("/api/run")
+    def api_run():
+        body = request.get_json(silent=True) or {}
+        task = body.get("task") or "all"
+        started, msg = runner.run_task(task)
+        return jsonify({"ok": started, "message": msg}), (200 if started else 409)
+
+    @app.get("/api/logs")
+    def api_logs():
+        try:
+            n = min(2000, max(10, int(request.args.get("lines", 200))))
+        except ValueError:
+            n = 200
+        return jsonify({"lines": n, "text": runner.logs(n)})
+
+    @app.post("/api/test_cookie")
+    def api_test_cookie():
+        body = request.get_json(silent=True) or {}
+        keyword = (body.get("keyword") or "活着").strip() or "活着"
+        res = runner.test_douban_cookie(keyword)
+        return jsonify(res)
+
+    # ---------------- CookieCloud 兼容服务端 ----------------
+    # MoviePilot v2.2.4 的路径是 /cookiecloud/update、/cookiecloud/get/<uuid>
+    # 标准 CookieCloud 是 /update、/get/<uuid>，这里两套都支持。
+    def cc_hello():
+        return app.response_class("Hello ZVideoHelper! COOKIECLOUD API = /cookiecloud\n", mimetype="text/plain")
+
+    def cc_update():
+        data = _read_json_body()
+        if not isinstance(data, dict):
+            return jsonify({"action": "error", "message": "invalid json"}), 400
+        uuid = data.get("uuid") or ""
+        encrypted = data.get("encrypted") or ""
+        try:
+            cookiecloud.save_upload(uuid, encrypted, extra={"crypto_type": data.get("crypto_type") or data.get("cryptoType")})
+        except cookiecloud.CookieCloudError as e:
+            return jsonify({"action": "error", "message": str(e)}), 400
+        logger.info(f"CookieCloud 上传成功：uuid={uuid}，密文长度={len(encrypted)}")
+        return jsonify({"action": "done"})
+
+    def cc_get(uuid):
+        try:
+            data = cookiecloud.load_upload(uuid)
+        except FileNotFoundError:
+            return jsonify({"error": "not found"}), 404
+        except cookiecloud.CookieCloudError as e:
+            return jsonify({"error": str(e)}), 400
+        if request.method == "POST":
+            body = _read_json_body() or {}
+            password = body.get("password") or ""
+            try:
+                payload = cookiecloud.decrypt_payload(
+                    data.get("encrypted") or "", uuid, password, data.get("crypto_type")
+                )
+                return jsonify(payload)
+            except Exception as e:  # noqa
+                return jsonify({"error": f"decrypt failed: {e}"}), 400
+        return jsonify(data)
+
+    for i, prefix in enumerate(("/cookiecloud", "")):
+        if prefix:
+            app.add_url_rule(prefix + "/", f"cc_hello_{i}", cc_hello, methods=["GET", "POST"])
+        app.add_url_rule(prefix + "/update", f"cc_update_{i}", cc_update, methods=["POST"])
+        app.add_url_rule(prefix + "/get/<uuid>", f"cc_get_{i}", cc_get, methods=["GET", "POST"])
+
+    return app
+
+
+def main():
+    cfg = config.load()
+    logutil.setup()
+    logger.info(f"极影视助手·单功能版 v{__version__} 启动，数据目录：{config.DATA_DIR}")
+    app = create_app()
+    scheduler.start()
+    runner.set_scheduler(scheduler)
+
+    # 首次启动若带着 onlyonce=true（原插件语义），立刻跑一次并复位
+    if cfg.get("onlyonce"):
+        config.update({"onlyonce": False})
+        runner.run_task("all")
+
+    host = os.environ.get("HOST", "0.0.0.0")
+    port = int(os.environ.get("PORT", "8000"))
+
+    try:
+        from waitress import serve
+        logger.info(f"Web 服务监听 {host}:{port}（waitress）")
+        serve(app, host=host, port=port, threads=8)
+    except ImportError:
+        logger.info(f"Web 服务监听 {host}:{port}（flask 开发服务器）")
+        app.run(host=host, port=port, threaded=True)
+
+
+if __name__ == "__main__":
+    main()
