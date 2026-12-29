@@ -62,8 +62,11 @@ class DoubanClient:
         if m:
             self.ck = m.group(1).strip()
             self.cookies["ck"] = self.ck
+        elif self.ck:
+            # 已有有效 ck 时豆瓣首页不再下发 Set-Cookie，沿用 CookieCloud 里的 ck 即可
+            logger.info("豆瓣首页未返回新的 Set-Cookie ck，沿用 CookieCloud 中已有的 ck")
         else:
-            logger.warning("刷新 ck 失败：豆瓣首页未返回 Set-Cookie ck（继续使用原 cookie 中的 ck）")
+            logger.error("获取 ck 失败：豆瓣首页未返回 Set-Cookie，且 CookieCloud 中也没有 ck")
         if not self.ck:
             logger.error("当前豆瓣 cookie 中没有可用的 ck，写观影状态可能会失败")
         return self.ck
