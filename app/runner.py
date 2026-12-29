@@ -5,7 +5,7 @@ import traceback
 
 import requests
 
-from . import __version__, config, cookiecloud, session as session_store, store
+from . import __version__, config, cookiecloud, notify as notify_mod, session as session_store, store
 from .douban import DoubanBlocked, DoubanClient, DoubanError, test_search
 from .logutil import setup as _log_setup, tail as log_tail
 from .zvideo import ZvideoService
@@ -205,6 +205,11 @@ def _run_wrapper(task: str):
         store.set_state(blocked_until=time.time() + cooldown, blocked_reason=str(e), consecutive_blocks=n)
         error = f"豆瓣风控，任务中止（已冷却 {int(cooldown // 60)} 分钟）：{e}"
         logger.error(error)
+        try:
+            _push(config.get(), "【极影视助手】豆瓣风控，任务已暂停",
+                   error + "\n已自动冷却，剩余条目下次继续。", level="important")
+        except Exception:  # noqa
+            pass
     except DoubanError as e:
         ok = False
         error = str(e)
@@ -232,11 +237,22 @@ def _run_wrapper(task: str):
                 "warnings": warnings,
             },
         )
-        # 通知（原插件只在 notify=true 时发站点消息；单功能版改为可选 Webhook）
+        # 通知（原插件只在 notify=true 时发站点消息；单功能版改为企微群机器人 / 邮件）
         try:
             cfg2 = config.get()
-            if cfg2.get("notify") and messages:
-                _notify(cfg2, messages)
+            if ok:
+                # 成功：默认不打扰（notify_level=all 时才每次都推）
+                detail = "；".join(summary)
+                if messages:
+                    detail += "\n" + "\n".join(messages[:20])
+                    if len(messages) > 20:
+                        detail += f"\n…… 其余 {len(messages) - 20} 条见面板日志"
+                _push(cfg2, "【极影视助手】任务完成", detail, level="success")
+            else:
+                detail = error or "未知错误"
+                if summary:
+                    detail += "\n" + "；".join(summary)
+                _push(cfg2, "【极影视助手】任务失败", detail, level="failure")
         except Exception as e:  # noqa
             logger.warning(f"发送通知失败：{e}")
         logger.info(f"========== 任务结束：{'成功' if ok else '失败'} ==========")
@@ -304,7 +320,7 @@ def keepalive_once(manual: bool = False):
             store.set_state(blocked_until=0, blocked_reason="", consecutive_blocks=0)
             if was_ok is False:
                 logger.info(f"豆瓣登录态已恢复（UID {uid or '未知'}）")
-                _safe_notify(cfg, [f"豆瓣登录态已恢复（UID {uid or '未知'}）"])
+                _push(cfg, "【极影视助手】豆瓣登录态已恢复", f"豆瓣登录态已恢复（UID {uid or '未知'}）", level="important")
             else:
                 logger.info(f"登录态保活：豆瓣登录有效（UID {uid or '未知'}）")
             return {"ok": True, "state": "valid", "uid": uid, "message": f"豆瓣登录有效（UID {uid or '未知'}）"}
@@ -314,7 +330,7 @@ def keepalive_once(manual: bool = False):
                    "或在面板粘贴新的豆瓣 Cookie 后点『检测登录态』")
             logger.warning(msg)
             if sess.get("login_ok") is not False:
-                _safe_notify(cfg, [msg])
+                _push(cfg, "【极影视助手】豆瓣登录态失效", msg, level="important")
             return {"ok": False, "state": "invalid", "message": "豆瓣登录已失效，请更新 Cookie"}
         if state == "blocked":
             store.set_state(blocked_until=now + 6 * 3600, blocked_reason=f"保活检测触发豆瓣风控：{res.get('detail') or ''}")
@@ -335,6 +351,16 @@ def _safe_notify(cfg, messages):
     try:
         if cfg.get("notify") and messages:
             _notify(cfg, messages)
+    except Exception as e:  # noqa
+        logger.warning(f"发送通知失败：{e}")
+
+
+def _push(cfg, subject, content, level="important"):
+    """按 notify_level 判断后推送通知，失败不影响主流程。"""
+    try:
+        if not notify_mod.should_notify(cfg, level):
+            return
+        notify_mod.notify(cfg, subject, content, level=level)
     except Exception as e:  # noqa
         logger.warning(f"发送通知失败：{e}")
 

@@ -130,11 +130,16 @@
         <label class="switch"><input type="checkbox" id="c_sync"> 同步在看/已看至豆瓣</label>
         <label class="switch"><input type="checkbox" id="c_usedouban"> 使用豆瓣评分（关闭则用 TMDB 评分）</label>
         <label class="switch"><input type="checkbox" id="c_keepalive"> 每日低频保活（检测豆瓣登录态；当天任务已访问豆瓣则自动跳过）</label>
-        <label class="switch"><input type="checkbox" id="c_notify"> 开启通知（Webhook，登录失效时也会提醒）</label>
+        <label class="switch"><input type="checkbox" id="c_notify"> 开启通知（企微群机器人，登录失效/风控/失败时提醒）</label>
+        <label class="switch"><input type="checkbox" id="c_email_notify"> 同时发送邮件（163 邮箱授权码）</label>
         <div class="row">
           <div>
             <label>执行周期（cron，5 段，Asia/Shanghai）</label>
-            <input type="text" id="c_cron" placeholder="0 0 * * *">
+            <input type="text" id="c_cron" placeholder="23 3 * * *">
+          </div>
+          <div>
+            <label>随机延后（分钟，避开整点高峰；0=不随机）</label>
+            <input type="number" id="c_jitter" min="0" step="1">
           </div>
           <div>
             <label>豆瓣评分更新周期（天，0 不更新）</label>
@@ -160,8 +165,40 @@
         <label>豆瓣 Cookie（手动，留空 = 使用服务端会话；填了则优先用手动值）</label>
         <input type="text" id="c_cookie" placeholder="留空 = 使用服务端会话（首次由 CookieCloud 导入）">
         <div class="hint">只有登录失效需要更新时才用得到：浏览器重新登录一次后 CookieCloud 会自动更新会话；也可以把浏览器请求头里的 Cookie 整段粘贴到这里。</div>
-        <label>通知 Webhook 地址（开启通知时 POST {title,text}）</label>
-        <input type="text" id="c_webhook" placeholder="http://192.168.0.14:32772/wecomchan?sendkey=...&msg={msg}&msg_type=text">
+        <div class="row">
+          <div>
+            <label>通知级别</label>
+            <select id="c_notify_level">
+              <option value="important">仅失败与异常（推荐）</option>
+              <option value="failure">仅失败</option>
+              <option value="all">每次任务都通知</option>
+            </select>
+          </div>
+          <div>
+            <label>企微群机器人 Webhook（留空用内置默认）</label>
+            <input type="text" id="c_webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...">
+          </div>
+        </div>
+        <div class="actions" style="margin:8px 0 14px">
+          <button type="button" class="ghost" onclick="testNotify(this)">发送测试通知</button>
+        </div>
+        <details>
+          <summary>邮件通知设置（发件 / 授权码 / 收件）</summary>
+          <div class="row">
+            <div>
+              <label>发件邮箱</label>
+              <input type="text" id="c_email_sender" placeholder="xxx@163.com">
+            </div>
+            <div>
+              <label>163 客户端授权码</label>
+              <input type="text" id="c_email_pwd" placeholder="已配置则显示为留空">
+            </div>
+            <div>
+              <label>收件邮箱（逗号分隔多个）</label>
+              <input type="text" id="c_email_receiver" placeholder="a@qq.com,b@163.com">
+            </div>
+          </div>
+        </details>
         <details>
           <summary>CookieCloud 设置（KEY / PASSWORD / 服务器）</summary>
           <div class="row">
@@ -306,7 +343,9 @@ function fillConfig(c){
   $('c_usedouban').checked = !!c.use_douban_score;
   $('c_keepalive').checked = c.keepalive_enabled !== false;
   $('c_notify').checked = !!c.notify;
+  $('c_email_notify').checked = !!c.email_notify;
   $('c_cron').value = c.cron || '';
+  $('c_jitter').value = c.random_delay_minutes != null ? c.random_delay_minutes : 60;
   $('c_days').value = c.douban_score_update_days;
   $('c_interval').value = c.query_interval;
   $('c_maxq').value = c.max_queries_per_run != null ? c.max_queries_per_run : 120;
@@ -315,6 +354,11 @@ function fillConfig(c){
   $('c_cookie').value = '';
   $('c_cookie').placeholder = c.cookie_set ? '已手动配置（留空保持不变）' : '留空 = 使用服务端会话（首次由 CookieCloud 导入）';
   $('c_webhook').value = c.webhook_url || '';
+  $('c_notify_level').value = c.notify_level || 'important';
+  $('c_email_sender').value = c.email_sender || '';
+  $('c_email_receiver').value = c.email_receiver || '';
+  $('c_email_pwd').value = '';
+  $('c_email_pwd').placeholder = c.email_password_set ? '已设置（留空不修改）' : '未设置';
   $('c_cckey').value = cc.key || '';
   $('c_ccpwd').value = '';
   $('c_ccpwd').placeholder = cc.password_set ? '已设置（留空不修改）' : '未设置';
@@ -336,13 +380,18 @@ async function saveConfig(ev){
     use_douban_score: $('c_usedouban').checked,
     keepalive_enabled: $('c_keepalive').checked,
     notify: $('c_notify').checked,
+    email_notify: $('c_email_notify').checked,
     cron: $('c_cron').value.trim(),
+    random_delay_minutes: parseInt($('c_jitter').value||'0',10),
     douban_score_update_days: parseInt($('c_days').value||'0',10),
     query_interval: parseFloat($('c_interval').value||'10'),
     max_queries_per_run: parseInt($('c_maxq').value||'0',10),
     keepalive_interval_hours: parseFloat($('c_ka_hours').value||'24'),
     db_path: $('c_dbpath').value.trim(),
     webhook_url: $('c_webhook').value.trim(),
+    notify_level: $('c_notify_level').value,
+    email_sender: $('c_email_sender').value.trim(),
+    email_receiver: $('c_email_receiver').value.trim(),
     cookiecloud: {
       key: $('c_cckey').value.trim(),
       password: $('c_ccpwd').value,
@@ -388,6 +437,20 @@ async function testCookie(btn){
   }catch(e){ toast('测试请求异常：'+e); }
   if(btn){ btn.disabled = false; btn.textContent = '测试豆瓣 Cookie'; }
   fetchStatus();
+}
+
+async function testNotify(btn){
+  if(btn){ btn.disabled = true; btn.textContent = '发送中…'; }
+  try{
+    const r = await fetch('/api/test_notify', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({})});
+    const j = await r.json();
+    if(j.ok){
+      toast('通知已发送' + (j.email ? '（邮件也已发送）' : '') + '：' + (j.message||''), 4200);
+    }else{
+      toast('通知发送失败：'+(j.error||'未知错误'), 4200);
+    }
+  }catch(e){ toast('通知请求异常：'+e); }
+  if(btn){ btn.disabled = false; btn.textContent = '发送测试通知'; }
 }
 
 async function fetchLogs(){

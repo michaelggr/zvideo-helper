@@ -11,11 +11,11 @@
 | 原插件配置/行为 | 本服务 |
 | --- | --- |
 | `enabled` 启用插件 | 一致 |
-| `cron` 执行周期（默认 `0 0 * * *`） | 一致，Asia/Shanghai |
+| `cron` 执行周期（默认 `0 0 * * *`） | **改为 `23 3 * * *`**，避开整点请求高峰（见下节） |
 | `sync_douban_status` 同步在看/已看至豆瓣 | 一致 |
 | `use_douban_score` 使用豆瓣评分（关闭则 TMDB） | 一致 |
 | `douban_score_update_days` 评分更新周期（天） | 一致 |
-| `notify` 开启通知 | 保留为可选 Webhook（默认关） |
+| `notify` 开启通知 | 保留，改为企微群机器人 / 邮件（默认关） |
 | `onlyonce` 立即运行一次 | 勾选保存即立刻运行一轮，随后自动复位 |
 | `clean_cache` 清理缓存数据 | 勾选保存后先清空已处理缓存再执行 |
 | `db_path` 极影视数据库路径（默认 `/zvideo/zvideo.db`） | 一致 |
@@ -64,7 +64,50 @@
 | `max_queries_per_run` | 120 | 单次任务最多发出的豆瓣请求数，0 表示不限；超出部分下次继续 |
 | `keepalive_enabled` | true | 是否开启每日低频登录态保活 |
 | `keepalive_interval_hours` | 24 | 保活最小间隔（小时，最小 6）；期间有过任何豆瓣访问就跳过 |
-| `webhook_url` | 空 | 开启通知时的 Webhook 地址（POST `{title,text}`），登录失效/恢复时也会发 |
+| `webhook_url` | 空 | 企微群机器人 Webhook 地址；留空则用内置默认群机器人 |
+| `notify_level` | `important` | 通知级别：`all` 每次任务都推 / `important` 仅失败与异常（推荐）/ `failure` 仅失败 |
+| `random_delay_minutes` | 60 | 定时任务触发后随机延后上限（分钟），避开整点请求扎堆；0 = 不随机 |
+| `email_notify` | false | 是否额外发邮件（163 邮箱 SMTP） |
+| `email_sender` / `email_password` / `email_receiver` | 空 | 邮件发件邮箱 / 163 客户端授权码 / 收件邮箱；也可用 `EMAIL_SENDER`、`EMAIL_PASSWORD`、`EMAIL_RECEIVER`、`EMAIL_NOTIFY` 环境变量注入（优先级高于 `config.json`） |
+
+## 定时策略：避开整点高峰（v1.2.0）
+
+原插件的 `cron` 是 `0 0 * * *`，即**每天零点整**发起一批豆瓣请求。整点是全网请求最扎堆的时刻，同一出口 IP 在 0 点集中搜索/写状态，很容易被豆瓣风控盯上。
+
+v1.2.0 改为：
+
+- 触发时刻 `23 3 * * *`（凌晨 3:23）；
+- 再叠加 `random_delay_minutes=60` 的随机延后（APScheduler `jitter`，`uniform(0, 3600)` 秒）；
+- 实际执行时间每天落在 **03:23 ~ 04:23** 之间且逐日不同，既避开整点，也避免形成固定行为指纹；
+- 登录态保活同样是 `09:23 + jitter(0~60min)`，且当天任务若已访问过豆瓣就整次跳过。
+
+> 踩坑记录：APScheduler 的 `jitter` 必须设在 **Trigger 实例**上（`trigger.jitter = 3600`）；
+> 通过 `add_job(..., jitter=...)` 传参在 trigger 已是实例时会被**静默忽略**，随机延后形同虚设。
+
+## 通知（v1.2.0）
+
+复用同 NAS 上 `sw-auto-redeem` 项目已有的两套通道，配置可直接复用：
+
+| 通道 | 实现 | 用途 |
+| --- | --- | --- |
+| 企微群机器人 | `POST https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...` | 推事件：任务失败、豆瓣风控中断、登录态失效/恢复 |
+| 163 邮箱 SMTP | `smtplib.SMTP_SSL('smtp.163.com', 465)` | 每日汇总或与企微并行 |
+
+- 群机器人只校验 `key`、不校验企业可信 IP，家庭宽带换 IP 不受影响；
+- 通知失败只记日志，**绝不阻断主流程**；
+- `notify_level=important`（默认）下，正常完成的任务不打扰，只在需要人关注时推送；
+- 面板提供「发送测试通知」按钮，可分别验证企微与邮件两条链路。
+
+环境变量注入（推荐，凭据不落 `config.json`）：
+
+```yaml
+environment:
+  - EMAIL_NOTIFY=true
+  - EMAIL_SENDER=a@163.com
+  - EMAIL_PASSWORD=你的163客户端授权码
+  - EMAIL_RECEIVER=a@b.com
+  - WECOM_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...
+```
 
 ## 部署（极空间 ZSpace）
 
@@ -101,7 +144,8 @@ zvideo-helper/
 │   ├── douban.py        # 豆瓣搜索 / 写观影状态 / 登录态检测 / 风控识别
 │   ├── zvideo.py        # 极影视数据库读写（含限速抖动与单次请求上限）
 │   ├── runner.py        # 任务串行执行、低频保活、状态汇总、通知
-│   ├── scheduler.py     # APScheduler 定时
+│   ├── scheduler.py     # APScheduler 定时（含 jitter 随机延后）
+│   ├── notify.py        # 企微群机器人 Webhook + 163 邮箱 SMTP 通知
 │   ├── store.py         # cache.json / state.json
 │   ├── logutil.py       # 日志
 │   └── templates/index.html

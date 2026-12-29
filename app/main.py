@@ -7,7 +7,7 @@ from pathlib import Path
 
 from flask import Flask, abort, jsonify, render_template, request
 
-from . import __version__, config, cookiecloud, logutil, runner
+from . import __version__, config, cookiecloud, logutil, notify as notify_mod, runner
 from .logutil import setup as _log_setup
 from .scheduler import Scheduler
 
@@ -65,7 +65,7 @@ def create_app():
         body = request.get_json(silent=True) or {}
         patch = {}
         bool_fields = ("enabled", "notify", "sync_douban_status", "clean_cache",
-                       "use_douban_score", "onlyonce", "keepalive_enabled")
+                       "use_douban_score", "onlyonce", "keepalive_enabled", "email_notify")
         for k in bool_fields:
             if k in body:
                 patch[k] = bool(body[k])
@@ -97,6 +97,23 @@ def create_app():
                 return jsonify({"ok": False, "error": "保活间隔必须是数字（小时）"}), 400
         if "webhook_url" in body:
             patch["webhook_url"] = str(body["webhook_url"] or "").strip()
+        if "random_delay_minutes" in body:
+            try:
+                patch["random_delay_minutes"] = max(0, int(body["random_delay_minutes"] or 0))
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "随机延后分钟数必须是整数"}), 400
+        if "notify_level" in body:
+            v = str(body["notify_level"] or "").strip().lower()
+            if v not in ("all", "important", "failure"):
+                return jsonify({"ok": False, "error": "通知级别只能是 all / important / failure"}), 400
+            patch["notify_level"] = v
+        for k in ("email_sender", "email_receiver"):
+            if k in body:
+                patch[k] = str(body[k] or "").strip()
+        if "email_password" in body:
+            v = str(body["email_password"] or "").strip()
+            if v:  # 空密码表示不修改
+                patch["email_password"] = v
         if "cookie" in body:
             v = body["cookie"]
             patch["cookie"] = str(v).strip() if v and str(v).strip() else None
@@ -152,6 +169,28 @@ def create_app():
         """立即检测一次豆瓣登录态（只发 1 个请求到 /mine/）。"""
         res = runner.keepalive_once(manual=True)
         return jsonify(res)
+
+    @app.post("/api/test_notify")
+    def api_test_notify():
+        """测试通知通道（企微群机器人 / 邮件）。"""
+        cfg = config.get()
+        body = request.get_json(silent=True) or {}
+        level = (body.get("level") or "important").strip().lower()
+        content = (body.get("content") or "这是一条来自极影视助手·单功能版的测试通知 ✅").strip()
+        subject = "【极影视助手】测试通知"
+        try:
+            url = (cfg.get("webhook_url") or "").strip() or notify_mod.DEFAULT_WECOM_WEBHOOK
+            if notify_mod._is_wecom(url):
+                ok = notify_mod.send_wecom(url, content, msg_type="text")
+            else:
+                ok = notify_mod.send_generic_webhook(url, subject, content)
+            mail_ok = None
+            if cfg.get("email_notify"):
+                mail_ok = notify_mod.send_email(cfg, subject, content)
+            return jsonify({"ok": bool(ok), "webhook": bool(ok), "email": mail_ok,
+                            "webhook_url": url, "message": content})
+        except Exception as e:  # noqa
+            return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
 
     # ---------------- CookieCloud 兼容服务端 ----------------
     # MoviePilot v2.2.4 的路径是 /cookiecloud/update、/cookiecloud/get/<uuid>
